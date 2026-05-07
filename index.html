@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <title>Euler & Camera Explorer | XR Blocks</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <link type="text/css" rel="stylesheet" href="https://xrblocks.github.io/css/xr.css" />
+    <style>
+        body { margin: 0; padding: 0; overflow: hidden; background-color: #000; }
+    </style>
+    <script>window.litDisableBundleWarning = true;</script>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.182.0/build/three.module.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.182.0/examples/jsm/",
+          "troika-three-text": "https://cdn.jsdelivr.net/gh/protectwise/troika@028b81cf308f0f22e5aa8e78196be56ec1997af5/packages/troika-three-text/src/index.js",
+          "troika-three-utils": "https://cdn.jsdelivr.net/gh/protectwise/troika@v0.52.4/packages/troika-three-utils/src/index.js",
+          "troika-worker-utils": "https://cdn.jsdelivr.net/gh/protectwise/troika@v0.52.4/packages/troika-worker-utils/src/index.js",
+          "bidi-js": "https://esm.sh/bidi-js@%5E1.0.2?target=es2022",
+          "webgl-sdf-generator": "https://esm.sh/webgl-sdf-generator@1.1.1/es2022/webgl-sdf-generator.mjs",
+          "lit": "https://cdn.jsdelivr.net/gh/lit/dist@3/core/lit-core.min.js",
+          "lit/": "https://esm.run/lit@3/",
+          "xrblocks": "https://cdn.jsdelivr.net/npm/xrblocks@0.10.0/build/xrblocks.js",
+          "xrblocks/addons/": "https://cdn.jsdelivr.net/npm/xrblocks@0.10.0/build/addons/"
+        }
+      }
+    </script>
+</head>
+<body>
+    <script type="module">
+        import 'xrblocks/addons/simulator/SimulatorAddons.js';
+        import * as THREE from 'three';
+        import * as xb from 'xrblocks';
+
+        const SHAPES = {
+            TETRAHEDRON: { name: 'Tetrahedron', geo: new THREE.TetrahedronGeometry(0.25), v: 4, e: 6, f: 4 },
+            CUBE: { name: 'Cube', geo: new THREE.BoxGeometry(0.35, 0.35, 0.35), v: 8, e: 12, f: 6 },
+            OCTAHEDRON: { name: 'Octahedron', geo: new THREE.OctahedronGeometry(0.3), v: 6, e: 12, f: 8 }
+        };
+
+        /**
+         * CameraViewManager: Displays live camera stream in a spatial panel.
+         */
+        class CameraViewManager extends xb.Script {
+            constructor() {
+                super();
+                this.panel = new xb.SpatialPanel({
+                    backgroundColor: '#1e1e1eaa',
+                    width: 1.0,
+                    height: 0.8
+                });
+                this.panel.position.set(-0.8, 1.4, -1.5);
+                this.panel.rotation.set(0, 0.3, 0);
+
+                const grid = this.panel.addGrid();
+                this.videoView = grid.addRow({weight: 0.7}).addVideo();
+                
+                const txtRow = grid.addRow({weight: 0.15});
+                this.cameraLabel = txtRow.addCol({weight: 1}).addText({
+                    text: 'Initializing Camera...', 
+                    fontColor: '#ffffff', 
+                    fontSize: 0.04 
+                });
+
+                const ctrlRow = grid.addRow({weight: 0.15});
+                ctrlRow.addCol({weight: 0.5}).addIconButton({ text: 'skip_previous', fontSize: 0.4 })
+                    .onTriggered = () => this.cycleCamera_(-1);
+                ctrlRow.addCol({weight: 0.5}).addIconButton({ text: 'skip_next', fontSize: 0.4 })
+                    .onTriggered = () => this.cycleCamera_(1);
+
+                this.add(this.panel);
+            }
+
+            async init() {
+                this.cameraStream = xb.core.deviceCamera;
+                this.cameraStream.addEventListener('statechange', (event) => {
+                    const states = {
+                        initializing: 'Initializing...',
+                        no_devices_found: 'Unsupported Device',
+                        error: 'Camera Error'
+                    };
+                    this.cameraLabel.setText(event.device?.label || states[event.state] || 'Camera');
+                    if (event.state === 'streaming') this.videoView.load(this.cameraStream);
+                });
+                
+                this.cameraLabel.setText(this.cameraStream.getCurrentDevice()?.label || 'Camera');
+                this.videoView.load(this.cameraStream);
+            }
+
+            async cycleCamera_(offset) {
+                const devices = this.cameraStream.getAvailableDevices();
+                if (devices.length <= 1) return;
+                const newIdx = (this.cameraStream.getCurrentDeviceIndex() + offset + devices.length) % devices.length;
+                await this.cameraStream.setDeviceId(devices[newIdx].deviceId);
+            }
+        }
+
+        /**
+         * EulerVisualizer: 3D geometry logic and its associated control panel.
+         */
+        class EulerVisualizer extends xb.Script {
+            constructor() {
+                super();
+                this.currentShapeKey = 'CUBE';
+                this.highlightMode = 'NONE';
+                this.vertexMeshes = [];
+                this.edgeMeshes = [];
+                this.faceMesh = null;
+                this.shapeGroup = new THREE.Group();
+                this.add(this.shapeGroup);
+
+                this.matVertexBase = new THREE.MeshPhongMaterial({ color: 0x888888 });
+                this.matVertexHigh = new THREE.MeshPhongMaterial({ color: 0xff3333, emissive: 0xaa0000 });
+                this.matEdgeBase = new THREE.MeshPhongMaterial({ color: 0xaaaaaa });
+                this.matEdgeHigh = new THREE.MeshPhongMaterial({ color: 0x33ff33, emissive: 0x00aa00 });
+                this.matFaceBase = new THREE.MeshPhongMaterial({ color: 0x4285f4, transparent: true, opacity: 0.3, side: THREE.DoubleSide });
+                this.matFaceHigh = new THREE.MeshPhongMaterial({ color: 0x4285f4, transparent: true, opacity: 0.85, side: THREE.DoubleSide });
+            }
+
+            init() {
+                this.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2.0));
+                const dl = new THREE.DirectionalLight(0xffffff, 1.0);
+                dl.position.set(1, 2, 1);
+                this.add(dl);
+
+                this.shapeGroup.position.set(0.6, 1.6, -1.2);
+                this.createUI();
+                this.loadShape(this.currentShapeKey);
+            }
+
+            createUI() {
+                this.panel = new xb.SpatialPanel({ width: 1.0, height: 0.8, backgroundColor: '#1e1e1ebb' });
+                this.panel.position.set(0.6, 1.0, -1.3);
+                this.panel.rotation.set(-0.2, -0.1, 0);
+                this.add(this.panel);
+
+                const grid = this.panel.addGrid();
+                grid.addRow({weight: 0.15}).addText({ text: "Euler's Theorem", fontSize: 0.07 });
+                
+                this.calcText = grid.addRow({weight: 0.15}).addText({ text: "...", fontSize: 0.035, fontColor: '#4285f4' });
+
+                const hlRow = grid.addRow({weight: 0.35});
+                this.btnV = hlRow.addCol({weight: 0.33}).addTextButton({ text: 'Vertices', fontSizeDp: 30 });
+                this.btnE = hlRow.addCol({weight: 0.33}).addTextButton({ text: 'Edges', fontSizeDp: 30 });
+                this.btnF = hlRow.addCol({weight: 0.33}).addTextButton({ text: 'Faces', fontSizeDp: 30 });
+
+                const shapeRow = grid.addRow({weight: 0.35});
+                shapeRow.addCol({weight: 0.33}).addTextButton({ text: 'Tetra', backgroundColor: '#444' }).onTriggered = () => this.loadShape('TETRAHEDRON');
+                shapeRow.addCol({weight: 0.33}).addTextButton({ text: 'Cube', backgroundColor: '#444' }).onTriggered = () => this.loadShape('CUBE');
+                shapeRow.addCol({weight: 0.33}).addTextButton({ text: 'Octa', backgroundColor: '#444' }).onTriggered = () => this.loadShape('OCTAHEDRON');
+
+                this.btnV.onTriggered = () => this.setHighlightMode('VERTICES');
+                this.btnE.onTriggered = () => this.setHighlightMode('EDGES');
+                this.btnF.onTriggered = () => this.setHighlightMode('FACES');
+            }
+
+            loadShape(key) {
+                this.currentShapeKey = key;
+                const d = SHAPES[key];
+                while(this.shapeGroup.children.length > 0) this.shapeGroup.remove(this.shapeGroup.children[0]);
+                this.vertexMeshes = [];
+                this.edgeMeshes = [];
+
+                this.faceMesh = new THREE.Mesh(d.geo, this.matFaceBase);
+                this.shapeGroup.add(this.faceMesh);
+
+                // Vertices
+                const pos = d.geo.attributes.position;
+                const seen = new Set();
+                for(let i = 0; i < pos.count; i++) {
+                    const v = new THREE.Vector3(pos.getX(i), pos.getY(i), pos.getZ(i));
+                    const k = `${v.x.toFixed(3)},${v.y.toFixed(3)},${v.z.toFixed(3)}`;
+                    if(!seen.has(k)) {
+                        seen.add(k);
+                        const s = new THREE.Mesh(new THREE.SphereGeometry(0.015, 8, 8), this.matVertexBase);
+                        s.position.copy(v);
+                        this.vertexMeshes.push(s);
+                        this.shapeGroup.add(s);
+                    }
+                }
+
+                // Edges
+                const eg = new THREE.EdgesGeometry(d.geo);
+                const ep = eg.attributes.position;
+                for(let i = 0; i < ep.count; i += 2) {
+                    const v1 = new THREE.Vector3(ep.getX(i), ep.getY(i), ep.getZ(i));
+                    const v2 = new THREE.Vector3(ep.getX(i+1), ep.getY(i+1), ep.getZ(i+1));
+                    const cyl = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, v1.distanceTo(v2), 6), this.matEdgeBase);
+                    cyl.position.copy(v1).lerp(v2, 0.5);
+                    cyl.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), v2.clone().sub(v1).normalize());
+                    this.edgeMeshes.push(cyl);
+                    this.shapeGroup.add(cyl);
+                }
+
+                this.calcText.setText(`V(${d.v}) - E(${d.e}) + F(${d.f}) = 2`);
+                this.setHighlightMode(this.highlightMode);
+            }
+
+            setHighlightMode(mode) {
+                this.highlightMode = mode;
+                this.vertexMeshes.forEach(v => { v.material = this.matVertexBase; v.scale.set(1,1,1); });
+                this.edgeMeshes.forEach(e => { e.material = this.matEdgeBase; e.scale.set(1,1,1); });
+                this.faceMesh.material = this.matFaceBase;
+
+                if (mode === 'VERTICES') this.vertexMeshes.forEach(v => { v.material = this.matVertexHigh; v.scale.set(1.8,1.8,1.8); });
+                else if (mode === 'EDGES') this.edgeMeshes.forEach(e => { e.material = this.matEdgeHigh; e.scale.set(2,1,2); });
+                else if (mode === 'FACES') this.faceMesh.material = this.matFaceHigh;
+            }
+
+            update() {
+                const dt = xb.getDeltaTime();
+                this.shapeGroup.rotation.y += 0.4 * dt;
+                this.shapeGroup.rotation.x += 0.2 * dt;
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            const options = new xb.Options();
+            options.enableUI();
+            options.enableCamera();
+            options.setAppTitle("Euler & Camera Explorer");
+            options.simulator.defaultMode = xb.SimulatorMode.POSE;
+
+            xb.add(new CameraViewManager());
+            xb.add(new EulerVisualizer());
+            xb.init(options);
+        });
+    </script>
+</body>
+</html>
