@@ -58,7 +58,7 @@
                 
                 const txtRow = grid.addRow({weight: 0.15});
                 this.cameraLabel = txtRow.addCol({weight: 1}).addText({
-                    text: 'Initializing Camera...', 
+                    text: 'Waiting for Camera...', 
                     fontColor: '#ffffff', 
                     fontSize: 0.04 
                 });
@@ -74,18 +74,40 @@
 
             async init() {
                 this.cameraStream = xb.core.deviceCamera;
-                this.cameraStream.addEventListener('statechange', (event) => {
+
+                const updateCameraUI = () => {
+                    const currentState = this.cameraStream.state;
+                    const device = this.cameraStream.getCurrentDevice();
+                    
                     const states = {
+                        stopped: 'Camera Stopped',
                         initializing: 'Initializing...',
                         no_devices_found: 'Unsupported Device',
-                        error: 'Camera Error'
+                        error: 'Camera Error',
+                        streaming: device?.label || 'Streaming'
                     };
-                    this.cameraLabel.setText(event.device?.label || states[event.state] || 'Camera');
-                    if (event.state === 'streaming') this.videoView.load(this.cameraStream);
-                });
+
+                    this.cameraLabel.setText(states[currentState] || 'Camera');
+
+                    if (currentState === 'streaming') {
+                        this.videoView.load(this.cameraStream);
+                    }
+                };
+
+                // Listen for any state changes
+                this.cameraStream.addEventListener('statechange', updateCameraUI);
                 
-                this.cameraLabel.setText(this.cameraStream.getCurrentDevice()?.label || 'Camera');
-                this.videoView.load(this.cameraStream);
+                // Initial check
+                updateCameraUI();
+
+                // Explicitly start if stopped
+                if (this.cameraStream.state === 'stopped') {
+                    try {
+                        await this.cameraStream.start();
+                    } catch (e) {
+                        console.error("Manual camera start failed:", e);
+                    }
+                }
             }
 
             async cycleCamera_(offset) {
